@@ -7,29 +7,37 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# Import libraries
+# --- External Libraries ---
 from PIL import Image
 import piexif
 from pillow_heif import register_heif_opener
 from hachoir.metadata import extractMetadata
 from hachoir.parser import createParser
+from mutagen.mp4 import MP4, MP4FreeForm
 
+# Enable HEIC support for reading
 register_heif_opener()
 
-# --- Settings ---
+# --- Global Settings ---
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.heic', '.mp4', '.mov'}
 JST = timezone(timedelta(hours=9))
-THRESHOLD_DATE = datetime(2000, 1, 1) # If date is before 2000, must check JSON
+THRESHOLD_DATE = datetime(2000, 1, 1)
 
 def get_exif_date(file_path):
-    """Get photo date from file's internal metadata (Exif)"""
+    """
+    Extract date from file's internal metadata.
+    """
     try:
-        if file_path.suffix.lower() in ['.jpg', '.jpeg', '.heic']:
+        if file_path.suffix.lower() in ['.jpg', '.jpeg', '.heic', '.png']:
             img = Image.open(file_path)
-            exif_dict = piexif.load(img.info.get("exif", b""))
-            dt_str = exif_dict.get("0th", {}).get(piexif.ImageIFD.DateTime)
+            exif_info = img.info.get("exif")
+            if not exif_info:
+                return None
+            exif_dict = piexif.load(exif_info)
+            
+            dt_str = exif_dict.get("Exif", {}).get(piexif.ExifIFD.DateTimeOriginal)
             if not dt_str:
-                dt_str = exif_dict.get("Exif", {}).get(piexif.ExifIFD.DateTimeOriginal)
+                dt_str = exif_dict.get("0th", {}).get(piexif.ImageIFD.DateTime)
             
             if dt_str:
                 return datetime.strptime(dt_str.decode('utf-8'), '%Y:%m:%d %H:%M:%S')
@@ -45,138 +53,144 @@ def get_exif_date(file_path):
         return None
     return None
 
+def write_metadata_to_file(file_path, dt):
+    """
+    Conditional forced write to metadata.
+    Fixes PNG exception and MP4 1970 Epoch issues.
+    """
+    ext = file_path.suffix.lower()
+    
+    # --- IMAGE CASE (JPG/JPEG/PNG) ---
+    if ext in ['.jpg', '.jpeg', '.png']:
+        try:
+            dt_str = dt.strftime('%Y:%m:%d %H:%M:%S')
+            img = Image.open(file_path)
+            
+            # Safely load Exif
+            exif_data = img.info.get("exif")
+            exif_dict = piexif.load(exif_data) if exif_data else {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}}
+            
+            # Check if DateTimeOriginal exists
+            current_val = exif_dict.get("Exif", {}).get(piexif.ExifIFD.DateTimeOriginal)
+            
+            if not current_val:
+                exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal] = dt_str.encode('utf-8')
+                exif_bytes = piexif.dump(exif_dict)
+                
+                if ext == '.png':
+                    # For PNG, we must save with the new Exif binary chunk
+                    img.save(file_path, exif=exif_bytes)
+                else:
+                    img.close() # Close before piexif.insert
+                    piexif.insert(exif_bytes, str(file_path))
+                return True, "Tag written successfully"
+            else:
+                if ext != '.png': img.close()
+                return True, "Tag already exists"
+        except Exception as e:
+            return False, f"Image write error: {str(e)}"
+
+    # --- VIDEO CASE (MP4/MOV) ---
+    elif ext in ['.mp4', '.mov']:
+        try:
+            video = MP4(file_path)
+            # Check for \xa9day (Creation Date)
+            if "\xa9day" not in video or not video["\xa9day"]:
+                # IMPORTANT: Mutagen expects a LIST of strings. 
+                # Also Google Photos prefers ISO format without UTC offset for local time interpretation.
+                date_formatted = dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+                video["\xa9day"] = [date_formatted] 
+                video.save()
+                return True, "Tag written successfully (MP4)"
+            else:
+                return True, "Tag already exists"
+        except Exception as e:
+            return False, f"Video write error: {str(e)}"
+            
+    return False, "Unsupported for write"
+
+# --- JSON and Filename Logic (Consistent with previous versions) ---
 def get_json_date_flexible(file_path):
-    """Find the matching JSON file and get the date"""
     base_name_only = file_path.stem 
     parent_dir = file_path.parent
-    
-    # Check for branch numbers like (1)
     suffix_match = re.search(r'\(\d+\)', base_name_only)
     suffix_str = suffix_match.group(0) if suffix_match else ""
     pure_base_name = base_name_only.replace(suffix_str, "") if suffix_str else base_name_only
-
     try:
         for p in parent_dir.iterdir():
-            if p.suffix.lower() == '.json':
-                target_json_name = p.name
-                # Rule for Google Takeout's JSON naming
-                if suffix_str:
-                    if not (pure_base_name in target_json_name and suffix_str in target_json_name):
-                        continue
-                else:
-                    if not target_json_name.startswith(base_name_only):
-                        continue
-
+            if p.suffix.lower() == '.json' and p.name.startswith(pure_base_name):
                 try:
                     with open(p, 'r', encoding='utf-8') as f:
                         data = json.load(f)
                         if 'photoTakenTime' in data and 'timestamp' in data['photoTakenTime']:
                             ts = int(data['photoTakenTime']['timestamp'])
                             return datetime.fromtimestamp(ts, JST).replace(tzinfo=None), p.name
-                except (KeyError, ValueError, json.JSONDecodeError):
-                    continue
-    except Exception:
-        return None, None
+                except: continue
+    except: return None, None
     return None, None
 
 def get_filename_date(file_path):
-    """Try to find a date (YYYYMMDD) in the file name"""
     match = re.search(r'(\d{8})', file_path.name)
     if match:
-        try:
-            return datetime.strptime(match.group(1), '%Y%m%d')
-        except ValueError:
-            return None
+        try: return datetime.strptime(match.group(1), '%Y%m%d')
+        except: return None
     return None
 
-def write_exif_date(file_path, dt):
-    """Save the found date into the image file's Exif"""
-    if file_path.suffix.lower() in ['.jpg', '.jpeg', '.heic']:
-        try:
-            dt_str = dt.strftime('%Y:%m:%d %H:%M:%S')
-            exif_dict = {"Exif": {piexif.ExifIFD.DateTimeOriginal: dt_str.encode('utf-8')}}
-            exif_bytes = piexif.dump(exif_dict)
-            if file_path.suffix.lower() == '.heic': return False
-            piexif.insert(exif_bytes, str(file_path))
-            return True
-        except Exception:
-            return False
-    return False
-
 def main():
-    print("=== Google Photos Date Fixer Tool ===")
-    input_dir_str = input("Step 1: Paste the path of your SOURCE folder (where photos are):\n> ").strip()
-    output_dir_str = input("Step 2: Paste the path of your OUTPUT folder (where to save):\n> ").strip()
+    print("=== Google Photos Date Fixer (Final Patch) ===")
+    input_dir_str = input("Source folder:\n> ").strip()
+    output_dir_str = input("Output folder:\n> ").strip()
 
     input_dir, output_dir = Path(input_dir_str), Path(output_dir_str)
-    if not input_dir.exists():
-        print("Error: Source folder not found! Please check the path."); sys.exit(1)
+    if not input_dir.exists(): print("Error!"); sys.exit(1)
 
     os.makedirs(output_dir, exist_ok=True)
     log_file_path = output_dir / 'process_log.csv'
     
-    # Create the Log File
     with open(log_file_path, 'w', encoding='utf-8-sig', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(['OriginalPath', 'DateSource', 'FoundDate', 'NewPath', 'Status', 'Message'])
 
-        print(f"\nStart processing... Log file will be saved at: {log_file_path}")
-        
         for root, _, files in os.walk(input_dir):
             for file in files:
                 file_path = Path(root) / file
-                # Skip files with unsupported extensions
                 if file_path.suffix.lower() not in EXTENSIONS: continue
 
-                # Try to get date from Exif
                 dt = get_exif_date(file_path)
                 source = "Exif" if dt else "None"
                 message = ""
 
-                # Special Rule: If date is missing or too old (before 2014), use JSON
                 if not dt or dt < THRESHOLD_DATE:
-                    if dt: message = f"Exif was too old ({dt.year}). Used JSON instead."
-                    
+                    if dt: message = f"Exif old ({dt.year}). "
                     json_dt, json_name = get_json_date_flexible(file_path)
                     if json_dt:
-                        dt = json_dt
-                        source = "JSON (Override)" if "old" in message else "JSON"
-                        message += f"Found date in: {json_name}"
-                        write_exif_date(file_path, dt)
-                    elif not dt:
-                        # Final check: File name
+                        dt, source = json_dt, ("JSON (Override)" if dt else "JSON")
+                        message += f"Used JSON: {json_name}"
+                    else:
                         fn_dt = get_filename_date(file_path)
-                        if fn_dt:
-                            dt = fn_dt
-                            source = "FileName"
-                            write_exif_date(file_path, dt)
+                        if fn_dt: dt, source = fn_dt, "FileName"
 
-                # Decide where to put the file
                 if dt:
                     year_dir = output_dir / dt.strftime('%Y')
                     dest_path = year_dir / file
-                    dt_str = dt.strftime('%Y-%m-%d %H:%M:%S')
-                else:
-                    year_dir = output_dir / "Unknown"
-                    dest_path = year_dir / file
-                    source = "Unknown"
-                    dt_str = "Unknown"
-
-                status = "Success"
-                try:
                     os.makedirs(year_dir, exist_ok=True)
+                    
                     if dest_path.exists():
-                        status = "Skipped"
-                        message = (message + " | " if message else "") + "File already exists in output folder"
+                        status, message = "Skipped", "Exists"
                     else:
                         shutil.copy2(file_path, dest_path)
-                except Exception as e:
-                    status = "Error"
-                    message = str(e)
+                        success, write_msg = write_metadata_to_file(dest_path, dt)
+                        message = (message + " | " if message else "") + write_msg
+                        status = "Success"
+                    dt_str = dt.strftime('%Y-%m-%d %H:%M:%S')
+                else:
+                    status, dt_str, source = "Unknown", "Unknown", "Unknown"
+                    dest_path = output_dir / "Unknown" / file
+                    os.makedirs(dest_path.parent, exist_ok=True)
+                    shutil.copy2(file_path, dest_path)
 
                 writer.writerow([file_path, source, dt_str, dest_path, status, message])
-                print(f"[{status}] {file} (Source: {source})")
+                print(f"[{status}] {file}")
 
 if __name__ == "__main__":
     main()
-    print(f"\nFinished! Please check the output folder.")
